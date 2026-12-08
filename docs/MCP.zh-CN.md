@@ -147,7 +147,7 @@ args = ["mcp"]
 }
 ```
 
-至少需要一个范围过滤条件；`filters: {}` 会被拒绝。未完成/已完成状态集由 `status` 推导，因此不要在过滤条件里再传 `status`，也不要传非任务的 `types`。单次最多 500 个任务；重复任务会出现在 `skipped` 中并标记 `repeating`。
+至少需要一个范围过滤条件；`filters: {}` 会被拒绝。未完成/已完成状态集由 `status` 推导，因此不要在过滤条件里再传 `status`，也不要传非任务的 `types`。单次最多 500 个任务；重复任务会出现在 `skipped` 中并标记 `repeating`。`filters.limit` 与 `filters.offset` 会被拒绝，而不是静默忽略。
 
 `regroup_project` 接受 `project`、`by`（`deadline`、`start_date` 或 `created_at`）、`heading_format`、`desc`、`undated_heading`、`title`、`keep_old` 和 `options`：
 

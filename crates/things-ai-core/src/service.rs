@@ -1234,6 +1234,12 @@ impl Service {
                 "bulk status cannot change items in Things Trash".to_string(),
             ));
         }
+        if query.limit.is_some() || query.offset != 0 {
+            return Err(Error::InvalidInput(
+                "bulk status does not support limit or offset; narrow the filters instead"
+                    .to_string(),
+            ));
+        }
         if !options.dry_run && !options.yes {
             return Err(Error::Conflict(
                 "bulk status can change many items; pass --yes to confirm".to_string(),

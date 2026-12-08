@@ -771,6 +771,18 @@ async fn bulk_status_dry_run_requires_scoping_filters() {
         .expect_err("empty filters must not match the whole database");
     assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
 
+    let error = server
+        .call_json(
+            "set_status_bulk",
+            json!({
+                "status": "completed",
+                "filters": {"text": "report", "limit": 1},
+                "options": {"dry_run": true}
+            }),
+        )
+        .expect_err("silently ignoring a limit is unsafe");
+    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
     let result = call(
         &server,
         "set_status_bulk",

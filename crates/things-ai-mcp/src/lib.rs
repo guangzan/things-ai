@@ -432,6 +432,12 @@ impl ThingsServer {
                         None,
                     ));
                 }
+                if input.filters.limit.is_some() || input.filters.offset != 0 {
+                    return Err(McpError::invalid_params(
+                        "set_status_bulk does not support filters.limit or filters.offset; narrow the filters instead",
+                        None,
+                    ));
+                }
                 let options = self.write_options(&input.options);
                 let status = ItemStatus::from(input.status);
                 let mut query = input
