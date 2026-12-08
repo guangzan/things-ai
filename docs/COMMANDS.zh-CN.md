@@ -164,6 +164,29 @@ ta project edit <PROJECT> --append-notes "Kickoff notes"
 
 关闭或重新打开项目需要 `--yes`，因为它会影响项目内的每项任务。
 
+### 按日期重组项目
+
+Things 的 URL scheme 无法在已有项目中创建标题分组。`project regroup` 会重建项目：创建一个带标题分组的新项目，把每个非重复任务移动到对应分组，逐项校验移动结果，最后把原项目移入 Trash。
+
+```sh
+# 只预览标题计划，不发送
+ta project regroup "Launch" --by deadline --dry-run --json
+
+# 按截止日期分组，标题使用中文格式
+ta project regroup "Launch" --by deadline \
+  --heading-format "%Y年%-m月%-d日" --yes
+
+# 无日期任务归入指定标题，而不是留在项目根
+ta project regroup "Launch" --undated-heading "未排期" --yes
+
+# 校验通过后保留原项目
+ta project regroup "Launch" --keep-old --yes
+```
+
+`--by` 可选 `deadline`（默认）、`start-date` 或 `created-at`。`--heading-format` 是 `chrono` 的 strftime 格式，默认 `%Y-%m-%d`。`--desc` 让标题按日期从新到旧排列。`--title` 可为新项目指定不同标题。`--undated-heading` 用于归集日期字段为空的任务；不提供时这些任务留在项目根。
+
+因为移动的是原有任务行，任务的 id、备注、标签、清单、日期和状态都会保留。只有全部移动都回读确认后，原项目才会被移入 Trash。重复项目、包含重复任务的项目会被拒绝；已完成或已取消的项目需要先重新打开。单次最多移动 500 个任务、创建 199 个标题。出于安全原因，即使传入 `--no-verify`，重组也会强制校验。
+
 ## 状态与删除
 
 ```sh
@@ -173,6 +196,21 @@ ta reopen <TARGET>
 ta delete <TARGET> --yes
 ta empty-trash --yes
 ```
+
+`done`、`cancel`、`reopen` 也可以不传目标，改用过滤条件批量修改。匹配到的任务会作为一条经过校验的 Things JSON 批量请求发送：
+
+```sh
+# 先预览会修改多少任务
+ta done --project "Launch" --deadline-to 2026-12-31 --dry-run --json
+
+# 确认批量修改
+ta done --project "Launch" --deadline-to 2026-12-31 --yes
+
+# 重新打开带某标签的全部任务
+ta reopen --tag follow-up --yes
+```
+
+批量模式至少需要一个范围过滤条件；空过滤条件会报错，避免误改整个数据库。状态过滤由命令推导（`done` / `cancel` 针对未完成任务，`reopen` 针对已完成和已取消任务），因此不允许再传 `--status`。除非使用 `--dry-run`，否则必须传 `--yes`。超过 500 个任务会直接拒绝而不是截断。重复任务会出现在 `skipped` 中并标记 `repeating`，不会导致整批失败。已经处于目标状态的任务不会被匹配，因此重复执行同一命令是安全的。批量状态只作用于任务。
 
 `delete` 会把条目移入 Things Trash。它不会永久抹除数据库行。`empty-trash` 会永久删除 Trash 中的全部内容且无法撤销，因此始终需要 `--yes`。
 

@@ -103,6 +103,8 @@ args = ["mcp"]
 | `add_project` | 创建并校验项目 |
 | `edit` | 部分编辑待办或项目 |
 | `set_status` | 打开、完成或取消 |
+| `set_status_bulk` | 按 `filters` 批量修改任务状态；非 dry-run 需要 `options.yes` |
+| `regroup_project` | 按日期重建项目标题分组并校验移动 |
 | `delete` | 移入 Things Trash；需要 `options.yes` |
 | `empty_trash` | 永久清空 Things Trash；需要 `options.yes` |
 | `add_tag` | 创建标签 |
@@ -129,6 +131,37 @@ args = ["mcp"]
 清单项按精确标题定位。每个写入工具都接受如下所述的 `options`。
 
 `add_todo`、`add_project` 和 `edit` 接受作为严格 24 小时制 `HH:MM` 字符串的 `reminder`。提醒会编码进 `when`，写作 `date@HH:MM`：创建使用提供的日期或默认今天，编辑则保留条目已有的计划日期。`anytime`、`someday` 和未排程条目返回 `conflict`。设置提醒会替换已有提醒；仅清除提醒返回 `unsupported`。因此 `edit` 暴露了 `clear_reminder`，让 agent 得到明确的类型化失败，而不是静默丢弃请求。
+
+### 批量状态与项目重组输入
+
+`set_status_bulk` 接收 `status`，以及与 `list` 相同的过滤字段，放在 `filters` 对象中：
+
+```json
+{
+  "status": "completed",
+  "filters": {
+    "project": "Launch",
+    "deadline_to": "2026-12-31"
+  },
+  "options": {"yes": true}
+}
+```
+
+至少需要一个范围过滤条件；`filters: {}` 会被拒绝。未完成/已完成状态集由 `status` 推导，因此不要在过滤条件里再传 `status`，也不要传非任务的 `types`。单次最多 500 个任务；重复任务会出现在 `skipped` 中并标记 `repeating`。
+
+`regroup_project` 接受 `project`、`by`（`deadline`、`start_date` 或 `created_at`）、`heading_format`、`desc`、`undated_heading`、`title`、`keep_old` 和 `options`：
+
+```json
+{
+  "project": "Launch",
+  "by": "deadline",
+  "heading_format": "%Y年%-m月%-d日",
+  "undated_heading": "未排期",
+  "options": {"dry_run": true}
+}
+```
+
+工具会创建替换项目、把每个任务移入对应标题、校验全部移动，然后在 `keep_old` 为 false 时把原项目移入 Trash。除非 `options.dry_run` 为 true，否则需要 `options.yes`。重复项目、包含重复任务的项目、已完成或已取消项目，以及超过 500 个任务的运行都会被拒绝。
 
 ### 导入输入
 
@@ -230,7 +263,7 @@ args = ["mcp"]
 
 这包括 `not_found`、`ambiguous`、`invalid_input`、`invalid_date`、`conflict`、`unsupported`、`permission_denied`、`auth_required`、`app_unavailable`、`verification_failed`，以及内部或数据库失败。客户端应检查 `isError` 与 `structuredContent.code`，而不是假定传输层失败。
 
-工具注解会给每个读取工具标记 `readOnlyHint: true`。`delete`、`empty_trash`、`delete_tag` 和 `delete_area` 还会设置 `destructiveHint: true`；调用方应请求显式确认。除非 `options.yes` 为 `true`，这些工具会以 `conflict` 失败。
+工具注解会给每个读取工具标记 `readOnlyHint: true`。`delete`、`empty_trash`、`delete_tag`、`delete_area` 和 `regroup_project` 还会设置 `destructiveHint: true`；调用方应请求显式确认。除非 `options.yes` 为 `true`，这些工具会以 `conflict` 失败。
 
 ## Things 限制
 

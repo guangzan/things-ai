@@ -131,6 +131,8 @@ async fn read_only_mode_hides_mutation_tools() {
     assert!(!names.iter().any(|name| name == "empty_trash"));
     assert!(!names.iter().any(|name| name == "add_area"));
     assert!(!names.iter().any(|name| name == "import"));
+    assert!(!names.iter().any(|name| name == "set_status_bulk"));
+    assert!(!names.iter().any(|name| name == "regroup_project"));
 }
 
 #[tokio::test]
@@ -201,6 +203,8 @@ async fn writable_mode_exposes_the_complete_tool_surface() {
         "add_project",
         "edit",
         "set_status",
+        "set_status_bulk",
+        "regroup_project",
         "delete",
         "empty_trash",
         "add_tag",
@@ -228,7 +232,7 @@ async fn only_delete_tools_are_annotated_destructive() {
         let annotations = tool.annotations.as_ref().expect("annotations");
         let expected = matches!(
             tool.name.as_ref(),
-            "delete" | "empty_trash" | "delete_tag" | "delete_area"
+            "delete" | "empty_trash" | "delete_tag" | "delete_area" | "regroup_project"
         );
         assert_eq!(
             annotations.destructive_hint,
@@ -584,6 +588,8 @@ async fn mutation_schemas_mark_required_identifiers() {
         ("add_project", &["title"][..]),
         ("edit", &["target"][..]),
         ("set_status", &["target", "status"][..]),
+        ("set_status_bulk", &["status", "filters"][..]),
+        ("regroup_project", &["project"][..]),
         ("delete", &["target"][..]),
         ("add_tag", &["name"][..]),
         ("rename_tag", &["target", "new_name"][..]),
@@ -751,6 +757,76 @@ async fn ambiguous_targets_are_tool_errors_not_protocol_errors() {
             .as_array()
             .is_some_and(|items| !items.is_empty())
     );
+}
+
+#[tokio::test]
+async fn bulk_status_dry_run_requires_scoping_filters() {
+    let fixture = Fixture::new();
+    let server = fixture.server(false);
+    let error = server
+        .call_json(
+            "set_status_bulk",
+            json!({"status": "completed", "filters": {}}),
+        )
+        .expect_err("empty filters must not match the whole database");
+    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
+    let result = call(
+        &server,
+        "set_status_bulk",
+        json!({
+            "status": "completed",
+            "filters": {"text": "report"},
+            "options": {"dry_run": true}
+        }),
+    );
+    assert_eq!(result["matched"], 1);
+    assert_eq!(result["requested"], 1);
+    assert_eq!(result["sent"], false);
+    assert_eq!(result["updated"][0]["id"], "todo-1");
+    assert!(
+        result["url"]
+            .as_str()
+            .expect("url")
+            .starts_with("things:///json?")
+    );
+}
+
+#[tokio::test]
+async fn regroup_dry_run_plans_headings_without_sending() {
+    let fixture = Fixture::new();
+    {
+        let connection =
+            rusqlite::Connection::open(fixture.service.database().path()).expect("fixture db");
+        connection
+            .execute_batch(
+                r#"
+                INSERT INTO TMTask(
+                    uuid, title, type, status, start, "index", project, deadline
+                ) VALUES
+                    ('regroup-1', 'Alpha', 0, 0, 1, 5, 'project-1', 132826240),
+                    ('regroup-2', 'Beta', 0, 0, 1, 6, 'project-1', 132827136),
+                    ('regroup-3', 'Undated', 0, 0, 1, 7, 'project-1', NULL);
+                "#,
+            )
+            .expect("insert regroup tasks");
+    }
+    let server = fixture.server(false);
+    let result = call(
+        &server,
+        "regroup_project",
+        json!({
+            "project": "Planning",
+            "by": "deadline",
+            "heading_format": "%Y年%-m月%-d日",
+            "options": {"dry_run": true}
+        }),
+    );
+    assert_eq!(result["dry_run"], true);
+    assert_eq!(result["total"], 3);
+    assert_eq!(result["groups"][0]["heading"], "2026年12月9日");
+    assert_eq!(result["groups"][1]["heading"], "2026年12月16日");
+    assert_eq!(result["root_count"], 1);
 }
 
 fn call(server: &ThingsServer, name: &str, arguments: Value) -> Value {

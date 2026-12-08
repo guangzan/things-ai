@@ -202,6 +202,43 @@ ta project edit <PROJECT> --append-notes "Kickoff notes"
 Closing or reopening a project requires `--yes`, because it affects every task
 inside the project.
 
+### Regroup a project by date
+
+Things cannot create headings inside an existing project through the URL
+scheme. `project regroup` rebuilds the project instead: it creates a
+replacement project with one heading per date, moves every non-repeating to-do
+into its heading, verifies every move, and then moves the original project to
+Trash.
+
+```sh
+# Preview the heading plan without sending anything
+ta project regroup "Launch" --by deadline --dry-run --json
+
+# Group by deadline with Chinese-style headings
+ta project regroup "Launch" --by deadline \
+  --heading-format "%Y年%-m月%-d日" --yes
+
+# Group to-dos with no date under a heading instead of the project root
+ta project regroup "Launch" --undated-heading "未排期" --yes
+
+# Keep the original project after the copy is verified
+ta project regroup "Launch" --keep-old --yes
+```
+
+`--by` accepts `deadline` (default), `start-date`, or `created-at`.
+`--heading-format` is a `chrono` strftime pattern and defaults to `%Y-%m-%d`.
+`--desc` orders headings newest first. `--title` sets a different title for the
+replacement project. `--undated-heading` groups to-dos whose date field is
+empty; without it they stay at the project root.
+
+To-do ids, notes, tags, checklists, dates, and statuses are preserved because
+the command moves the existing rows rather than recreating them. The original
+project is only trashed after every move is read back from the database.
+Repeating projects and projects containing repeating to-dos are rejected;
+closed projects must be reopened first. A run may move at most 500 to-dos and
+create at most 199 headings. Regroup always verifies internally, even with
+`--no-verify`, because the destructive step depends on it.
+
 ## Status and deletion
 
 ```sh
@@ -211,6 +248,29 @@ ta reopen <TARGET>
 ta delete <TARGET> --yes
 ta empty-trash --yes
 ```
+
+`done`, `cancel`, and `reopen` also accept filters instead of a target. The
+matched to-dos are changed in one verified Things JSON batch:
+
+```sh
+# Preview how many to-dos would change
+ta done --project "Launch" --deadline-to 2026-12-31 --dry-run --json
+
+# Confirm the batch
+ta done --project "Launch" --deadline-to 2026-12-31 --yes
+
+# Reopen everything with a tag
+ta reopen --tag follow-up --yes
+```
+
+Bulk mode requires at least one scoping filter; an empty filter set is an
+error rather than a database-wide change. The status filter is derived from the
+command (`done`/`cancel` target open to-dos, `reopen` targets completed and
+canceled to-dos), so `--status` is rejected. `--yes` is required unless
+`--dry-run` is set. Runs over 500 to-dos are rejected instead of truncated.
+Repeating to-dos are listed in `skipped` with reason `repeating` and do not
+fail the batch. To-dos already in the target status are not matched, so running
+the same command twice is safe. Bulk status only operates on to-dos.
 
 `delete` moves the item to Things Trash. It does not permanently erase the
 database row. `empty-trash` permanently deletes everything in the Trash and

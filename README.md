@@ -40,6 +40,10 @@ around a strict safety boundary:
   title substring; ambiguous references return candidates instead of guessing
 - Create, partial edit, complete, cancel, reopen, move between
   projects/areas/headings, and move to Trash
+- Bulk status changes by filter (`done`/`cancel`/`reopen`), sent as one
+  verified Things JSON batch
+- Project regrouping: rebuild a project with one heading per date group while
+  preserving every to-do id and field
 - Time-based reminders with strict `HH:MM` input
 - Tag and area create/rename/delete with usage counts
 - Bulk Things JSON import from a file or stdin, with per-item identity read-back
@@ -140,6 +144,16 @@ ta edit <id> --append-notes "Ask legal for feedback"
 ta edit <id> --reminder 08:45
 ta done <id>
 ta reopen <id>
+
+# Bulk status by filter (preview first, then confirm)
+ta done --project Launch --deadline-to 2026-12-31 --dry-run --json
+ta done --project Launch --deadline-to 2026-12-31 --yes
+ta reopen --tag follow-up --yes
+
+# Rebuild a project with one heading per deadline date
+ta project regroup Launch --by deadline \
+  --heading-format "%Y年%-m月%-d日" --undated-heading "未排期" --dry-run --json
+ta project regroup Launch --by deadline --yes
 
 # Tags, areas, and import
 ta tag add "deep-work"

@@ -19,6 +19,11 @@ use crate::verify::{
     Verification, VerifyOptions, wait_for_area, wait_for_status, wait_for_tag, wait_for_title,
 };
 
+/// Upper bound for one bulk status update. Larger runs must be split.
+pub const MAX_BULK_STATUS: usize = 500;
+/// Upper bound for one regrouping run. Larger projects must be split.
+pub const MAX_REGROUP_MOVES: usize = 500;
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct WriteOptions {
@@ -95,6 +100,130 @@ pub struct UpdatedItemResult {
     pub observed_status: Option<ItemStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// A to-do deliberately left out of a bulk status change.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BulkStatusSkip {
+    pub id: String,
+    pub title: String,
+    pub reason: String,
+}
+
+/// Result of changing the status of every to-do matched by a query.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BulkStatusResult {
+    pub status: ItemStatus,
+    /// To-dos matched by the filters, before repeating items were skipped.
+    pub matched: usize,
+    /// To-dos included in the batch.
+    pub requested: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<BulkStatusSkip>,
+    pub sent: bool,
+    pub verification: Verification,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updated: Vec<UpdatedItemResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Date field used to group to-dos into headings during a project regroup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupField {
+    Deadline,
+    StartDate,
+    CreatedAt,
+}
+
+impl GroupField {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deadline => "deadline",
+            Self::StartDate => "start_date",
+            Self::CreatedAt => "created_at",
+        }
+    }
+}
+
+impl std::str::FromStr for GroupField {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().replace('-', "_").as_str() {
+            "deadline" => Ok(Self::Deadline),
+            "start" | "start_date" | "when" => Ok(Self::StartDate),
+            "created" | "created_at" | "creation" => Ok(Self::CreatedAt),
+            other => Err(Error::InvalidInput(format!(
+                "unknown group field {other:?}; expected deadline, start_date, or created_at"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RegroupOptions {
+    pub by: GroupField,
+    /// `chrono` strftime format used for heading titles.
+    pub heading_format: String,
+    pub descending: bool,
+    /// Optional heading for to-dos with no value in the grouping field.
+    /// Without it those to-dos stay at the project root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undated_heading: Option<String>,
+    /// Title for the replacement project. Defaults to the original title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_title: Option<String>,
+    /// Keep the original project instead of moving it to Trash.
+    pub keep_old: bool,
+}
+
+impl Default for RegroupOptions {
+    fn default() -> Self {
+        Self {
+            by: GroupField::Deadline,
+            heading_format: "%Y-%m-%d".to_string(),
+            descending: false,
+            undated_heading: None,
+            new_title: None,
+            keep_old: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RegroupGroup {
+    pub heading: String,
+    pub count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todo_ids: Vec<String>,
+}
+
+/// Plan and outcome of rebuilding a project grouped by a date field.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RegroupResult {
+    pub project_id: String,
+    pub project_title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_project_id: Option<String>,
+    pub new_project_title: String,
+    pub by: GroupField,
+    pub groups: Vec<RegroupGroup>,
+    /// To-dos kept at the new project's root because they have no date.
+    pub root_count: usize,
+    pub total: usize,
+    pub sent: bool,
+    pub dry_run: bool,
+    /// Moves confirmed against the database.
+    pub moved: usize,
+    pub old_trashed: bool,
+    pub verification: Verification,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1069,6 +1198,491 @@ impl Service {
             updated: Vec::new(),
             item: self.database.get(item.id()).ok(),
         })
+    }
+
+    /// Change the status of every to-do matched by `query` in one JSON update.
+    ///
+    /// Bulk status only operates on to-dos that are not repeating. The status
+    /// filter is derived from `status`, so callers cannot accidentally mix a
+    /// status filter with the requested transition. Runs of more than
+    /// [`MAX_BULK_STATUS`] items are rejected rather than truncated.
+    pub fn set_status_bulk(
+        &self,
+        query: &ItemQuery,
+        status: ItemStatus,
+        options: &WriteOptions,
+    ) -> Result<BulkStatusResult> {
+        self.ensure_writable()?;
+        if !query.filter.status.is_empty() {
+            return Err(Error::InvalidInput(
+                "bulk status derives its status filter from the operation; remove the status filter"
+                    .to_string(),
+            ));
+        }
+        if query
+            .filter
+            .item_types
+            .iter()
+            .any(|item_type| *item_type != ItemType::Todo)
+        {
+            return Err(Error::InvalidInput(
+                "bulk status only supports to-dos; remove project or heading types".to_string(),
+            ));
+        }
+        if query.filter.trashed == Some(true) {
+            return Err(Error::InvalidInput(
+                "bulk status cannot change items in Things Trash".to_string(),
+            ));
+        }
+        if !options.dry_run && !options.yes {
+            return Err(Error::Conflict(
+                "bulk status can change many items; pass --yes to confirm".to_string(),
+            ));
+        }
+
+        let mut query = query.clone();
+        query.view = None;
+        query.filter.item_types = vec![ItemType::Todo];
+        query.filter.trashed = Some(false);
+        query.filter.status = match status {
+            ItemStatus::Open => vec![ItemStatus::Completed, ItemStatus::Canceled],
+            ItemStatus::Completed | ItemStatus::Canceled => vec![ItemStatus::Open],
+        };
+        query.limit = None;
+        query.offset = 0;
+        query.include_notes = false;
+        query.include_checklist = false;
+
+        let page = self.list(&query)?;
+        let matched = page.total;
+        let mut actionable = Vec::new();
+        let mut skipped = Vec::new();
+        for item in page.items {
+            let Item::Todo(todo) = item else {
+                continue;
+            };
+            if todo.repeating {
+                skipped.push(BulkStatusSkip {
+                    id: todo.id,
+                    title: todo.title,
+                    reason: "repeating".to_string(),
+                });
+            } else {
+                actionable.push(todo);
+            }
+        }
+        if actionable.len() > MAX_BULK_STATUS {
+            return Err(Error::InvalidInput(format!(
+                "bulk status matched {} to-dos; narrow the filters or split the work (limit {MAX_BULK_STATUS})",
+                actionable.len()
+            )));
+        }
+        if actionable.is_empty() {
+            return Ok(BulkStatusResult {
+                status,
+                matched,
+                requested: 0,
+                skipped,
+                sent: false,
+                verification: Verification::default(),
+                url: None,
+                updated: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
+
+        let attributes = match status {
+            ItemStatus::Completed => serde_json::json!({"completed": true}),
+            ItemStatus::Canceled => serde_json::json!({"canceled": true}),
+            ItemStatus::Open => serde_json::json!({"completed": false, "canceled": false}),
+        };
+        let payload = actionable
+            .iter()
+            .map(|todo| {
+                serde_json::json!({
+                    "type": "to-do",
+                    "operation": "update",
+                    "id": &todo.id,
+                    "attributes": attributes,
+                })
+            })
+            .collect::<Vec<_>>();
+        let data =
+            serde_json::to_string(&payload).map_err(|error| Error::Internal(error.to_string()))?;
+        let requested = actionable.len();
+        // Reuse the import path so validation, token handling, dispatch, and
+        // per-item status read-back stay identical to `ta import`.
+        let result = self.import(&data, options)?;
+        Ok(BulkStatusResult {
+            status,
+            matched,
+            requested,
+            skipped,
+            sent: result.sent,
+            verification: result.verification,
+            url: Some(result.url),
+            updated: result.updated,
+            warnings: result.warnings,
+        })
+    }
+
+    /// Rebuild a project with one heading per date group and move every
+    /// non-repeating to-do into its heading. The replacement is verified
+    /// before the original project is moved to Trash.
+    pub fn regroup_project(
+        &self,
+        target: &str,
+        options: &RegroupOptions,
+        write: &WriteOptions,
+    ) -> Result<RegroupResult> {
+        self.ensure_writable()?;
+        let item = self.database.resolve_typed(target, ItemType::Project)?;
+        let Item::Project(project) = item else {
+            return Err(Error::InvalidInput(format!(
+                "{target:?} does not resolve to a project"
+            )));
+        };
+        if project.repeating {
+            return Err(Error::Unsupported(
+                "repeating projects cannot be regrouped; edit the repeat in Things first"
+                    .to_string(),
+            ));
+        }
+        if project.status != ItemStatus::Open {
+            return Err(Error::Conflict(format!(
+                "{:?} is {}; reopen it before regrouping",
+                project.title,
+                project.status.as_str()
+            )));
+        }
+        if options.heading_format.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "heading format cannot be empty".to_string(),
+            ));
+        }
+        if let Some(heading) = &options.undated_heading
+            && heading.trim().is_empty()
+        {
+            return Err(Error::InvalidInput(
+                "undated heading cannot be empty".to_string(),
+            ));
+        }
+        let new_title = options
+            .new_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&project.title)
+            .to_string();
+        validate_strftime(&options.heading_format)?;
+
+        let mut query = ItemQuery {
+            include_notes: false,
+            include_checklist: false,
+            ..ItemQuery::default()
+        };
+        query.filter.item_types = vec![ItemType::Todo];
+        query.filter.project = Some(project.id.clone());
+        query.filter.trashed = Some(false);
+        query.filter.include_closed_project_tasks = true;
+        let todos = self.database.list_todos(&query)?.items;
+        if todos.is_empty() {
+            return Err(Error::NotFound(format!(
+                "{:?} has no to-dos to regroup",
+                project.title
+            )));
+        }
+        let repeating = todos
+            .iter()
+            .filter(|todo| todo.repeating)
+            .map(|todo| todo.title.as_str())
+            .collect::<Vec<_>>();
+        if !repeating.is_empty() {
+            let mut sample = repeating.iter().take(3).copied().collect::<Vec<_>>();
+            if repeating.len() > sample.len() {
+                sample.push("...");
+            }
+            return Err(Error::Unsupported(format!(
+                "{:?} contains {} repeating to-do(s) ({}); move or edit them in Things before regrouping",
+                project.title,
+                repeating.len(),
+                sample.join(", ")
+            )));
+        }
+        if todos.len() > MAX_REGROUP_MOVES {
+            return Err(Error::InvalidInput(format!(
+                "regroup would move {} to-dos; split the project or move some tasks first (limit {MAX_REGROUP_MOVES})",
+                todos.len()
+            )));
+        }
+
+        let mut dated = Vec::new();
+        let mut undated = Vec::new();
+        for todo in todos {
+            match group_date(&todo, options.by) {
+                Some(date) => dated.push((date, todo)),
+                None => undated.push(todo),
+            }
+        }
+        dated.sort_by_key(|(date, _)| *date);
+        if options.descending {
+            dated.reverse();
+        }
+
+        let mut groups: Vec<RegroupGroup> = Vec::new();
+        let mut group_index = std::collections::HashMap::new();
+        for (date, todo) in dated {
+            let heading = format_heading(&options.heading_format, date)?;
+            if let Some(index) = group_index.get(&heading) {
+                let group: &mut RegroupGroup = &mut groups[*index];
+                group.count += 1;
+                group.todo_ids.push(todo.id);
+            } else {
+                group_index.insert(heading.clone(), groups.len());
+                groups.push(RegroupGroup {
+                    heading,
+                    count: 1,
+                    todo_ids: vec![todo.id],
+                });
+            }
+        }
+        let undated_ids = undated.into_iter().map(|todo| todo.id).collect::<Vec<_>>();
+        let mut root_count = undated_ids.len();
+        let mut root_ids = undated_ids;
+        if let Some(heading) = &options.undated_heading {
+            root_count = 0;
+            let mut ids = std::mem::take(&mut root_ids);
+            if !ids.is_empty() {
+                if let Some(index) = group_index.get(heading) {
+                    let group: &mut RegroupGroup = &mut groups[*index];
+                    group.count += ids.len();
+                    group.todo_ids.append(&mut ids);
+                } else {
+                    let count = ids.len();
+                    groups.push(RegroupGroup {
+                        heading: heading.clone(),
+                        count,
+                        todo_ids: ids,
+                    });
+                }
+            }
+        }
+
+        let result = |new_project_id: Option<String>,
+                      sent: bool,
+                      moved: usize,
+                      old_trashed: bool,
+                      verification: Verification,
+                      warnings: Vec<String>| RegroupResult {
+            project_id: project.id.clone(),
+            project_title: project.title.clone(),
+            new_project_id,
+            new_project_title: new_title.clone(),
+            by: options.by,
+            groups: groups.clone(),
+            root_count,
+            total: groups.iter().map(|group| group.count).sum::<usize>() + root_count,
+            sent,
+            dry_run: write.dry_run,
+            moved,
+            old_trashed,
+            verification,
+            warnings,
+        };
+
+        if write.dry_run {
+            return Ok(result(
+                None,
+                false,
+                0,
+                false,
+                Verification::default(),
+                Vec::new(),
+            ));
+        }
+        if !write.yes {
+            return Err(Error::Conflict(
+                "regroup creates a replacement project and moves every to-do; pass --yes to confirm"
+                    .to_string(),
+            ));
+        }
+        if groups.len() + 1 > 200 {
+            return Err(Error::InvalidInput(format!(
+                "regroup needs {} heading(s); Things JSON accepts at most 199 headings per project",
+                groups.len()
+            )));
+        }
+
+        let mut attributes = serde_json::Map::new();
+        attributes.insert("title".to_string(), serde_json::json!(&new_title));
+        if !project.notes.is_empty() {
+            attributes.insert("notes".to_string(), serde_json::json!(&project.notes));
+        }
+        if let Some(date) = project.start_date {
+            attributes.insert("when".to_string(), serde_json::json!(date.to_string()));
+        } else if project.start_bucket == crate::models::StartBucket::Someday {
+            attributes.insert("when".to_string(), serde_json::json!("someday"));
+        }
+        if let Some(deadline) = project.deadline {
+            attributes.insert(
+                "deadline".to_string(),
+                serde_json::json!(deadline.to_string()),
+            );
+        }
+        if !project.tags.is_empty() {
+            attributes.insert("tags".to_string(), serde_json::json!(&project.tags));
+        }
+        if let Some(area_id) = &project.area_id {
+            attributes.insert("area-id".to_string(), serde_json::json!(area_id));
+        }
+        attributes.insert(
+            "items".to_string(),
+            serde_json::Value::Array(
+                groups
+                    .iter()
+                    .map(|group| {
+                        serde_json::json!({
+                            "type": "heading",
+                            "attributes": {"title": group.heading},
+                        })
+                    })
+                    .collect(),
+            ),
+        );
+        let data = serde_json::to_string(&vec![serde_json::json!({
+            "type": "project",
+            "attributes": attributes,
+        })])
+        .map_err(|error| Error::Internal(error.to_string()))?;
+        let mut verified_write = write.clone();
+        // The original project is only trashed after the moves are read back,
+        // so regrouping always verifies even when --no-verify was passed.
+        verified_write.verify = true;
+        let created = self.import(&data, &verified_write)?;
+        let Some(new_project_id) = created
+            .created
+            .iter()
+            .find(|item| item.item_type == ItemType::Project && item.confirmed)
+            .and_then(|item| item.id.clone())
+        else {
+            return Err(Error::VerificationFailed(
+                "the replacement project was sent but not verified; no to-dos were moved"
+                    .to_string(),
+            ));
+        };
+
+        let headings = self.database.list_headings(&new_project_id)?;
+        let heading_ids = headings
+            .into_iter()
+            .map(|heading| (heading.title, heading.id))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut moves = Vec::new();
+        let mut expected: Vec<(String, Option<String>)> = Vec::new();
+        for group in &groups {
+            let Some(heading_id) = heading_ids.get(&group.heading) else {
+                return Err(Error::VerificationFailed(format!(
+                    "the replacement project is missing heading {:?}; no to-dos were moved",
+                    group.heading
+                )));
+            };
+            for todo_id in &group.todo_ids {
+                moves.push(serde_json::json!({
+                    "type": "to-do",
+                    "operation": "update",
+                    "id": todo_id,
+                    "attributes": {
+                        "list-id": &new_project_id,
+                        "heading-id": heading_id,
+                    },
+                }));
+                expected.push((todo_id.clone(), Some(heading_id.clone())));
+            }
+        }
+        for todo_id in &root_ids {
+            moves.push(serde_json::json!({
+                "type": "to-do",
+                "operation": "update",
+                "id": todo_id,
+                "attributes": {"list-id": &new_project_id},
+            }));
+            expected.push((todo_id.clone(), None));
+        }
+        let move_data =
+            serde_json::to_string(&moves).map_err(|error| Error::Internal(error.to_string()))?;
+        let url =
+            crate::url_scheme::import_json(&move_data, Some(&self.token()?), write.foreground)?;
+        automation::open_url(&url, write.foreground)?;
+
+        let new_id = new_project_id.clone();
+        let verification = crate::verify::wait_for(self.verify_options(), || {
+            for (todo_id, heading_id) in &expected {
+                let Some(Item::Todo(todo)) = self.database.get_by_id(todo_id)? else {
+                    return Ok(None);
+                };
+                let landed = match heading_id {
+                    Some(heading_id) => todo.heading_id.as_deref() == Some(heading_id.as_str()),
+                    None => {
+                        todo.project_id.as_deref() == Some(new_id.as_str())
+                            && todo.heading_id.is_none()
+                    }
+                };
+                if !landed {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(format!(
+                "{}/{} moves confirmed",
+                expected.len(),
+                expected.len()
+            )))
+        })?;
+
+        if !verification.verified {
+            return Ok(result(
+                Some(new_project_id),
+                true,
+                0,
+                false,
+                verification,
+                vec![
+                    "move verification failed or timed out; the original project was kept"
+                        .to_string(),
+                ],
+            ));
+        }
+
+        let mut warnings = Vec::new();
+        let mut old_trashed = false;
+        if !options.keep_old {
+            match automation::delete_item(&project.id, "project") {
+                Ok(()) => {
+                    let trash = crate::verify::wait_for(self.verify_options(), || {
+                        let project = self.database.get_project(&project.id)?;
+                        Ok(project
+                            .filter(|project| project.trashed)
+                            .map(|_| "old project trashed".to_string()))
+                    })?;
+                    old_trashed = trash.verified;
+                    if !old_trashed {
+                        warnings.push(
+                            "the original project was sent to Trash but the move was not confirmed"
+                                .to_string(),
+                        );
+                    }
+                }
+                Err(error) => warnings.push(format!(
+                    "the to-dos were moved, but the original project could not be moved to Trash: {error}"
+                )),
+            }
+        }
+        Ok(result(
+            Some(new_project_id),
+            true,
+            expected.len(),
+            old_trashed,
+            verification,
+            warnings,
+        ))
     }
 
     pub fn delete(&self, target: &str, options: &WriteOptions) -> Result<WriteResult> {
@@ -4147,6 +4761,31 @@ fn tags_match(actual: &[String], requested: &[String], warnings: &[String]) -> b
                 .any(|warning| warning.contains(&format!("{tag:?}")))
         })
         .all(|tag| actual.iter().any(|value| value.eq_ignore_ascii_case(tag)))
+}
+
+fn group_date(todo: &Todo, by: GroupField) -> Option<chrono::NaiveDate> {
+    match by {
+        GroupField::Deadline => todo.deadline,
+        GroupField::StartDate => todo.start_date,
+        GroupField::CreatedAt => todo
+            .created_at
+            .map(|value| value.with_timezone(&chrono::Local).date_naive()),
+    }
+}
+
+fn validate_strftime(format: &str) -> Result<()> {
+    use chrono::format::{Item, StrftimeItems};
+    if StrftimeItems::new(format).any(|item| matches!(item, Item::Error)) {
+        return Err(Error::InvalidInput(format!(
+            "invalid heading format {format:?}; use a chrono strftime pattern such as %Y-%m-%d"
+        )));
+    }
+    Ok(())
+}
+
+fn format_heading(format: &str, date: chrono::NaiveDate) -> Result<String> {
+    validate_strftime(format)?;
+    Ok(date.format(format).to_string())
 }
 
 #[cfg(test)]

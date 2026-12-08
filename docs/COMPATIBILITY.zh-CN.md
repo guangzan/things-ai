@@ -25,6 +25,8 @@ Things 并未公布稳定的 SQLite schema。读取器使用了防御性的列�
 | 编辑待办 | `things:///update` | 写入前后字段，含日期 / 时间提醒 |
 | 编辑项目 | `things:///update-project` | 写入前后字段，含日期 / 时间提醒 |
 | 完成 / 取消 / 重新打开 | `AppleScript` 状态 | 精确状态 |
+| 批量完成 / 取消 / 重新打开 | `things:///json` updates | 按条目回读状态 |
+| 项目重组 | `things:///json` 创建 + 移动 | 回读标题分组、项目与每个任务的分组 |
 | 删除 | `AppleScript` delete | 已入废纸篓标志 |
 | 清空 Trash | `AppleScript` empty trash | Trash 计数归零 |
 | 创建标签 | `AppleScript` | 标签出现 |
@@ -67,7 +69,11 @@ Things 的 `AppleScript` 字典无法定位已经在 Trash 中的条目：`to do
 
 ### 标题分组（Headings）
 
-Things 没有提供针对标题分组的脚本命令，因此它们可以被读取并用作过滤条件，但不能创建、重命名或删除。标题分组，以及在不改变条目计划的前提下移除提醒，都需要在 Things UI 中编辑。
+Things 没有提供针对标题分组的脚本命令，因此它们可以被读取并用作过滤条件，但不能在已有项目中创建、重命名或删除。`json` URL 只在创建新项目时接受 heading 条目，因此 `project regroup` 会重建项目：先创建带标题分组的替换项目，再用 `list-id` + `heading-id` 移动每个任务、逐项回读，最后才把原项目移入 Trash。直接重命名/删除标题分组，以及在不改变条目计划的前提下移除提醒，仍然需要在 Things UI 中操作。
+
+### 批量状态
+
+批量状态使用一条包含多个 `operation: update` 的 `things:///json` 载荷，而不是为每个任务调用一次 AppleScript。未完成/已完成状态过滤由命令推导，因此所有匹配任务都执行同一状态变更。重复任务会被拒绝并列入 `skipped`。Things 会异步处理 JSON 更新；校验会轮询直到观察到全部目标状态或 `verify_timeout_ms` 超时。单批上限为 500 个条目，超过会直接拒绝而不是截断。
 
 ### 校验
 

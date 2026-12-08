@@ -15,7 +15,8 @@ use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use things_ai_core::{
-    Config, CreateTodo, EditItem, ItemQuery, ItemStatus, Service, WriteOptions,
+    Config, CreateTodo, EditItem, GroupField, ItemQuery, ItemStatus, RegroupOptions, Service,
+    WriteOptions,
     models::{ItemType, View},
     query::{Filter, SortField, SortOrder},
 };
@@ -224,6 +225,22 @@ impl ThingsServer {
                     false,
                     &["target", "status"],
                 ),
+                tool_required::<BulkStatusInput>(
+                    "set_status_bulk",
+                    "Set the status of every non-repeating to-do matched by filters in one Things JSON batch. The status filter is derived from status. Requires at least one scoping filter and options.yes=true unless options.dry_run=true. Runs over 500 to-dos are rejected.",
+                    false,
+                    false,
+                    false,
+                    &["status", "filters"],
+                ),
+                tool_required::<RegroupInput>(
+                    "regroup_project",
+                    "Rebuild a project with one heading per date group and move every non-repeating to-do into its heading, preserving to-do ids and fields. Creates a replacement project, verifies every move, then moves the original project to Trash unless keep_old is true. Requires options.yes=true unless options.dry_run=true.",
+                    false,
+                    false,
+                    true,
+                    &["project"],
+                ),
                 tool_required::<DeleteInput>(
                     "delete",
                     "Move a todo or project to Things Trash through AppleScript. Requires options.yes=true. An item that is already in the Trash cannot be deleted again; use empty_trash instead.",
@@ -404,6 +421,46 @@ impl ThingsServer {
                 to_value(
                     service
                         .set_status(&input.target, status, &options)
+                        .map_err(|error| map_error(&error))?,
+                )?
+            }
+            "set_status_bulk" if !self.mcp_config.read_only => {
+                let input: BulkStatusInput = decode(arguments)?;
+                if !input.filters.has_scope_filter() {
+                    return Err(McpError::invalid_params(
+                        "filters must include at least one scoping filter such as project, tag, text, or a date bound",
+                        None,
+                    ));
+                }
+                let options = self.write_options(&input.options);
+                let status = ItemStatus::from(input.status);
+                let mut query = input
+                    .filters
+                    .into_query(self.mcp_config.default_limit, self.mcp_config.max_limit);
+                query.limit = None;
+                query.offset = 0;
+                to_value(
+                    service
+                        .set_status_bulk(&query, status, &options)
+                        .map_err(|error| map_error(&error))?,
+                )?
+            }
+            "regroup_project" if !self.mcp_config.read_only => {
+                let input: RegroupInput = decode(arguments)?;
+                let options = self.write_options(&input.options);
+                let regroup = RegroupOptions {
+                    by: input.by.unwrap_or(GroupField::Deadline),
+                    heading_format: input
+                        .heading_format
+                        .unwrap_or_else(|| "%Y-%m-%d".to_string()),
+                    descending: input.desc,
+                    undated_heading: input.undated_heading,
+                    new_title: input.title,
+                    keep_old: input.keep_old,
+                };
+                to_value(
+                    service
+                        .regroup_project(&input.project, &regroup, &options)
                         .map_err(|error| map_error(&error))?,
                 )?
             }
@@ -694,12 +751,15 @@ fn agent_brief() -> Value {
             "Deleting moves an item to Things Trash and requires options.yes=true.",
             "empty_trash permanently deletes everything in Things Trash and requires options.yes=true.",
             "Deleting an item that is already in Things Trash returns a conflict error, because Things cannot address trashed items individually. Only empty_trash removes them.",
-            "Areas support list/create/rename/delete; headings are read-only because Things has no scripting command for them."
+            "Areas support list/create/rename/delete; headings cannot be created in an existing project because Things has no scripting command for them. Use regroup_project to rebuild a project with date headings.",
+            "set_status_bulk changes every non-repeating to-do matched by filters, requires at least one scoping filter, and requires options.yes=true unless dry_run is true. Repeating to-dos are returned in skipped.",
+            "regroup_project creates a replacement project with headings, moves and verifies every non-repeating to-do, then trashes the original unless keep_old is true. It requires options.yes=true unless dry_run is true."
         ],
         "workflow": [
             "List or search with a small limit.",
             "List and search return bounded fields; use get on the chosen id when full notes or checklist matter.",
             "Use edit for partial changes and set_status to reopen or close.",
+            "For many to-dos, use set_status_bulk with scoping filters; inspect matched, requested, skipped, and verification. For project headings, use regroup_project with dry_run first.",
             "Inspect verification.verified; if false, the write was sent but not confirmed.",
             "For import, inspect both created and updated arrays. Mixed-field updates report fields-not-verified even if their status landed; only status-only updates can be fully confirmed.",
             "Checklist-item updates support completed/canceled only and are read back from TMChecklistItem. Update destinations are reference-checked, so valid moves are accepted. To-dos use list/list-id and heading/heading-id; projects use area/area-id. Unknown ids, empty ids, wrong-type destination fields, and mismatched nested parents fail before sending.",
@@ -712,7 +772,7 @@ fn agent_brief() -> Value {
 #[serde(deny_unknown_fields)]
 pub struct EmptyInput {}
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ListInput {
     pub view: Option<View>,
@@ -859,6 +919,36 @@ impl ListInput {
             include_checklist: self.include_checklist,
         }
     }
+
+    /// True when at least one option narrows which items are matched.
+    fn has_scope_filter(&self) -> bool {
+        self.project.is_some()
+            || self.area.is_some()
+            || self.heading.is_some()
+            || self.tag.is_some()
+            || !self.tags_all.is_empty()
+            || !self.tags_any.is_empty()
+            || !self.tags_none.is_empty()
+            || self.text.is_some()
+            || self.title_regex.is_some()
+            || self.notes_regex.is_some()
+            || self.created_from.is_some()
+            || self.created_to.is_some()
+            || self.modified_from.is_some()
+            || self.modified_to.is_some()
+            || self.completed_after.is_some()
+            || self.completed_before.is_some()
+            || self.start_from.is_some()
+            || self.start_to.is_some()
+            || self.deadline_from.is_some()
+            || self.deadline_to.is_some()
+            || self.overdue
+            || self.has_deadline.is_some()
+            || self.has_reminder.is_some()
+            || self.has_tags.is_some()
+            || self.has_checklist.is_some()
+            || self.repeating.is_some()
+    }
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -973,7 +1063,7 @@ pub struct HeadingsInput {
     pub project: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusValue {
     #[default]
@@ -992,7 +1082,7 @@ impl From<StatusValue> for ItemStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TypeValue {
     Todo,
@@ -1010,7 +1100,7 @@ impl From<TypeValue> for ItemType {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SortValue {
     Index,
@@ -1194,6 +1284,33 @@ impl From<EditInput> for EditItem {
 pub struct StatusInput {
     pub target: String,
     pub status: StatusValue,
+    pub options: WriteInput,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BulkStatusInput {
+    pub status: StatusValue,
+    /// Required scoping filters. The to-do type and open/closed status set are
+    /// derived from `status`, so do not pass `status` or non-todo `types`.
+    #[serde(default)]
+    pub filters: ListInput,
+    #[serde(default)]
+    pub options: WriteInput,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RegroupInput {
+    pub project: String,
+    /// `deadline`, `start_date`, or `created_at`. Defaults to `deadline`.
+    pub by: Option<GroupField>,
+    /// `chrono` strftime format for heading titles. Defaults to `%Y-%m-%d`.
+    pub heading_format: Option<String>,
+    pub desc: bool,
+    pub undated_heading: Option<String>,
+    pub title: Option<String>,
+    pub keep_old: bool,
     pub options: WriteInput,
 }
 

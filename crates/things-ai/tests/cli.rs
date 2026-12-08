@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use serde_json::Value;
 use tempfile::TempDir;
 
 struct Fixture {
@@ -604,4 +605,122 @@ fn reminder_conflicts_and_invalid_times_fail_before_dispatch() {
             .stdout(predicate::str::is_empty())
             .stderr(predicate::str::contains("\"error\":"));
     }
+}
+
+#[test]
+fn bulk_status_dry_run_builds_one_json_batch() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .args(["done", "--text", "report", "--dry-run", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let value: Value = serde_json::from_slice(&output).expect("json");
+    assert_eq!(value["status"], "completed");
+    assert_eq!(value["matched"], 1);
+    assert_eq!(value["requested"], 1);
+    assert_eq!(value["sent"], false);
+    assert_eq!(value["updated"][0]["id"], "todo-1");
+    assert_eq!(value["updated"][0]["reason"], "dry-run");
+    assert!(
+        value["url"]
+            .as_str()
+            .expect("url")
+            .starts_with("things:///json?")
+    );
+}
+
+#[test]
+fn bulk_status_requires_filters_or_a_target() {
+    let fixture = Fixture::new();
+    fixture
+        .command()
+        .args(["done", "--dry-run", "--json"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("at least one filter"));
+    fixture
+        .command()
+        .args(["done", "todo-1", "--text", "report", "--dry-run", "--json"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("either a target or filters"));
+}
+
+#[test]
+fn regroup_dry_run_groups_by_deadline_and_keeps_undated_tasks_at_the_root() {
+    let fixture = Fixture::new();
+    {
+        let connection = rusqlite::Connection::open(fixture.path()).expect("fixture db");
+        connection
+            .execute_batch(
+                r#"
+                INSERT INTO TMTask(
+                    uuid, title, type, status, start, "index", project, deadline
+                ) VALUES
+                    ('regroup-1', 'Alpha', 0, 0, 1, 5, 'project-1', 132826240),
+                    ('regroup-2', 'Beta', 0, 0, 1, 6, 'project-1', 132827136),
+                    ('regroup-3', 'Undated', 0, 0, 1, 7, 'project-1', NULL);
+                "#,
+            )
+            .expect("insert regroup tasks");
+    }
+    let output = fixture
+        .command()
+        .args([
+            "project",
+            "regroup",
+            "Planning",
+            "--by",
+            "deadline",
+            "--heading-format",
+            "%Y年%-m月%-d日",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let value: Value = serde_json::from_slice(&output).expect("json");
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["sent"], false);
+    assert_eq!(value["total"], 3);
+    assert_eq!(value["groups"][0]["heading"], "2026年12月9日");
+    assert_eq!(value["groups"][0]["count"], 1);
+    assert_eq!(value["groups"][1]["heading"], "2026年12月16日");
+    assert_eq!(value["groups"][1]["count"], 1);
+    assert_eq!(value["root_count"], 1);
+}
+
+#[test]
+fn regroup_rejects_an_invalid_heading_format_before_sending() {
+    let fixture = Fixture::new();
+    {
+        let connection = rusqlite::Connection::open(fixture.path()).expect("fixture db");
+        connection
+            .execute_batch(
+                "INSERT INTO TMTask(uuid, title, type, status, start, \"index\", project, deadline)
+                 VALUES ('regroup-1', 'Alpha', 0, 0, 1, 5, 'project-1', 132826240);",
+            )
+            .expect("insert regroup task");
+    }
+    fixture
+        .command()
+        .args([
+            "project",
+            "regroup",
+            "Planning",
+            "--heading-format",
+            "%Q",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("invalid heading format"));
 }
