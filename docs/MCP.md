@@ -189,7 +189,8 @@ wrapped in a `filters` object:
 At least one scoping filter is required; `filters: {}` is rejected. The
 open/closed status set is derived from `status`, so do not pass a `status`
 filter or non-todo `types`. Runs are capped at 500 to-dos; repeating to-dos are
-returned in `skipped` with reason `repeating`.
+returned in `skipped` with reason `repeating`. `filters.limit` and
+`filters.offset` are rejected rather than silently ignored.
 
 `regroup_project` accepts `project`, `by` (`deadline`, `start_date`, or
 `created_at`), `heading_format`, `desc`, `undated_heading`, `title`,

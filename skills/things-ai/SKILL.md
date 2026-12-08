@@ -87,7 +87,8 @@ At least one scoping filter is required. The status filter is derived from the
 command, so do not pass `--status`. `--yes` is required unless `--dry-run` is
 set. Read `matched`, `requested`, `skipped`, and `verification.verified`.
 Repeating to-dos appear in `skipped` with reason `repeating`; already-closed
-items do not match a second run. Batches above 500 to-dos are rejected.
+items do not match a second run. Batches above 500 to-dos are rejected, and
+`--limit` / `--offset` are rejected rather than silently ignored.
 
 ## Regroup a project
 

@@ -267,7 +267,8 @@ Bulk mode requires at least one scoping filter; an empty filter set is an
 error rather than a database-wide change. The status filter is derived from the
 command (`done`/`cancel` target open to-dos, `reopen` targets completed and
 canceled to-dos), so `--status` is rejected. `--yes` is required unless
-`--dry-run` is set. Runs over 500 to-dos are rejected instead of truncated.
+`--dry-run` is set. Runs over 500 to-dos are rejected instead of truncated, and
+`--limit` / `--offset` are rejected rather than silently ignored.
 Repeating to-dos are listed in `skipped` with reason `repeating` and do not
 fail the batch. To-dos already in the target status are not matched, so running
 the same command twice is safe. Bulk status only operates on to-dos.

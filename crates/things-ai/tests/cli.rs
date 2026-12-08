@@ -648,6 +648,20 @@ fn bulk_status_requires_filters_or_a_target() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("either a target or filters"));
+    fixture
+        .command()
+        .args([
+            "done",
+            "--text",
+            "report",
+            "--limit",
+            "1",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("does not support limit or offset"));
 }
 
 #[test]
