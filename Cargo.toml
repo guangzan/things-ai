@@ -72,3 +72,8 @@ pr-run-mode = "plan"
 plan-jobs = ["./release-preflight"]
 github-custom-job-permissions = { "release-homebrew" = { "contents" = "read", "id-token" = "write", "packages" = "write" } }
 
+# GitHub retired the macos-14 arm64 runner in late 2026; cargo-dist 0.32
+# still defaults aarch64-apple-darwin to it.
+[workspace.metadata.dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+
