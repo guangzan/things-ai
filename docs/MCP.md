@@ -133,6 +133,8 @@ These are hidden when `read_only = true` or `ta mcp --read-only` is used.
 | `add_project` | Create and verify a project |
 | `edit` | Partially edit a todo or project |
 | `set_status` | Open, complete, or cancel |
+| `set_status_bulk` | Change every to-do matched by `filters`; `options.yes` required unless dry-run |
+| `regroup_project` | Rebuild a project with date headings and verified moves |
 | `delete` | Move to Things Trash; `options.yes` required |
 | `empty_trash` | Permanently empty Things Trash; `options.yes` required |
 | `add_tag` | Create a tag |
@@ -167,6 +169,47 @@ scheduled date. `anytime`, `someday`, and unscheduled items return `conflict`.
 Setting a reminder replaces an existing one; clearing only a reminder returns
 `unsupported`. `edit` therefore exposes `clear_reminder` so agents get a clear,
 typed failure rather than silently dropping the request.
+
+### Bulk status and regroup input
+
+`set_status_bulk` takes a `status` plus the same filter fields as `list`,
+wrapped in a `filters` object:
+
+```json
+{
+  "status": "completed",
+  "filters": {
+    "project": "Launch",
+    "deadline_to": "2026-12-31"
+  },
+  "options": {"yes": true}
+}
+```
+
+At least one scoping filter is required; `filters: {}` is rejected. The
+open/closed status set is derived from `status`, so do not pass a `status`
+filter or non-todo `types`. Runs are capped at 500 to-dos; repeating to-dos are
+returned in `skipped` with reason `repeating`.
+
+`regroup_project` accepts `project`, `by` (`deadline`, `start_date`, or
+`created_at`), `heading_format`, `desc`, `undated_heading`, `title`,
+`keep_old`, and `options`:
+
+```json
+{
+  "project": "Launch",
+  "by": "deadline",
+  "heading_format": "%Y年%-m月%-d日",
+  "undated_heading": "未排期",
+  "options": {"dry_run": true}
+}
+```
+
+The tool creates a replacement project, moves every to-do into its heading,
+verifies all moves, and then moves the original project to Trash unless
+`keep_old` is true. `options.yes` is required unless `options.dry_run` is true.
+It rejects repeating projects, projects containing repeating to-dos, closed
+projects, and runs over 500 to-dos.
 
 ### Import input
 

@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 use things_ai_core::error::ErrorCode;
 use things_ai_core::models::{Area, Heading, Item, ItemStatus, ItemType, Tag, View};
 use things_ai_core::query::{Filter, ItemQuery, Page, SortField, SortOrder};
-use things_ai_core::service::{CreateProject, EditItem, WriteOptions, WriteResult};
+use things_ai_core::service::{
+    BulkStatusResult, CreateProject, EditItem, GroupField, RegroupOptions, RegroupResult,
+    WriteOptions, WriteResult,
+};
 use things_ai_core::{Config, CreateTodo, Database, Error, Result, Service};
 use things_ai_mcp::{McpConfig, ThingsServer};
 
@@ -123,12 +126,12 @@ enum Command {
     Add(AddArgs),
     /// Partially edit a to-do or project.
     Edit(EditArgs),
-    /// Mark an item completed.
-    Done { target: String },
-    /// Mark an item canceled.
-    Cancel { target: String },
-    /// Reopen a completed or canceled item.
-    Reopen { target: String },
+    /// Mark a to-do completed, or every to-do matched by filters.
+    Done(BulkStatusArgs),
+    /// Mark a to-do canceled, or every to-do matched by filters.
+    Cancel(BulkStatusArgs),
+    /// Reopen a completed or canceled to-do, or every one matched by filters.
+    Reopen(BulkStatusArgs),
     /// Move an item to Things Trash. An item that is already in the Trash
     /// cannot be deleted again; use `ta empty-trash` instead.
     Delete { target: String },
@@ -186,6 +189,8 @@ enum ProjectCommand {
     Add(Box<ProjectAddArgs>),
     /// Edit a project.
     Edit(Box<EditArgs>),
+    /// Rebuild a project with one heading per date group, preserving to-do ids.
+    Regroup(Box<ProjectRegroupArgs>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -220,7 +225,7 @@ enum ConfigCommand {
     Show,
 }
 
-#[derive(Debug, Args, Default)]
+#[derive(Debug, Args, Default, Serialize)]
 struct ListArgs {
     /// Filter by status. Repeat or comma-separate: open,completed,canceled.
     #[arg(long, value_delimiter = ',')]
@@ -330,6 +335,63 @@ struct ListArgs {
     checklist: bool,
 }
 
+impl ListArgs {
+    /// True when no filter, sort, or display option was provided.
+    fn is_default(&self) -> bool {
+        serde_json::to_value(self).is_ok_and(|current| {
+            serde_json::to_value(Self::default()).is_ok_and(|default| current == default)
+        })
+    }
+
+    /// True when at least one option narrows which items are matched.
+    /// Display-only options such as `--notes` and `--limit` do not count.
+    fn has_scope_filter(&self) -> bool {
+        self.project.is_some()
+            || self.area.is_some()
+            || self.heading.is_some()
+            || self.tag.is_some()
+            || !self.tags_all.is_empty()
+            || !self.tags_any.is_empty()
+            || !self.tags_none.is_empty()
+            || self.text.is_some()
+            || self.title_regex.is_some()
+            || self.notes_regex.is_some()
+            || self.created_from.is_some()
+            || self.created_to.is_some()
+            || self.modified_from.is_some()
+            || self.modified_to.is_some()
+            || self.completed_after.is_some()
+            || self.completed_before.is_some()
+            || self.start_from.is_some()
+            || self.start_to.is_some()
+            || self.deadline_from.is_some()
+            || self.deadline_to.is_some()
+            || self.overdue
+            || self.has_deadline
+            || self.no_deadline
+            || self.has_reminder
+            || self.no_reminder
+            || self.has_tags
+            || self.no_tags
+            || self.has_checklist
+            || self.no_checklist
+            || self.trashed
+            || self.not_trashed
+            || self.closed_projects
+            || self.repeating
+            || self.not_repeating
+    }
+}
+
+#[derive(Debug, Args, Default)]
+struct BulkStatusArgs {
+    /// Item id, id prefix, exact title, or unique title substring.
+    /// Omit to update every to-do matched by the filters.
+    target: Option<String>,
+    #[command(flatten)]
+    filters: ListArgs,
+}
+
 #[derive(Debug, Args)]
 struct AddArgs {
     title: String,
@@ -376,6 +438,47 @@ struct ProjectAddArgs {
     todos: Vec<String>,
     #[arg(long)]
     reveal: bool,
+}
+
+#[derive(Debug, Args)]
+struct ProjectRegroupArgs {
+    /// Project id, id prefix, exact title, or unique title substring.
+    project: String,
+    /// Date field used to create headings.
+    #[arg(long, value_enum, default_value_t = GroupFieldArg::Deadline)]
+    by: GroupFieldArg,
+    /// chrono strftime format for heading titles, such as `%Y年%-m月%-d日`.
+    #[arg(long, default_value = "%Y-%m-%d")]
+    heading_format: String,
+    /// Order headings newest first.
+    #[arg(long)]
+    desc: bool,
+    /// Put to-dos with no date under this heading instead of the project root.
+    #[arg(long)]
+    undated_heading: Option<String>,
+    /// Title for the replacement project. Defaults to the current title.
+    #[arg(long)]
+    title: Option<String>,
+    /// Keep the original project instead of moving it to Trash.
+    #[arg(long)]
+    keep_old: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum GroupFieldArg {
+    Deadline,
+    StartDate,
+    CreatedAt,
+}
+
+impl From<GroupFieldArg> for GroupField {
+    fn from(value: GroupFieldArg) -> Self {
+        match value {
+            GroupFieldArg::Deadline => Self::Deadline,
+            GroupFieldArg::StartDate => Self::StartDate,
+            GroupFieldArg::CreatedAt => Self::CreatedAt,
+        }
+    }
 }
 
 #[derive(Debug, Args, Default)]
@@ -581,18 +684,13 @@ fn run_service_command(
             let result = service.edit(&edit_item(args)?, options)?;
             output_write(&result, mode)
         }
-        Command::Done { target } => output_write(
-            &service.set_status(target, ItemStatus::Completed, options)?,
-            mode,
-        ),
-        Command::Cancel { target } => output_write(
-            &service.set_status(target, ItemStatus::Canceled, options)?,
-            mode,
-        ),
-        Command::Reopen { target } => output_write(
-            &service.set_status(target, ItemStatus::Open, options)?,
-            mode,
-        ),
+        Command::Done(args) => {
+            set_status_command(service, ItemStatus::Completed, args, options, mode)
+        }
+        Command::Cancel(args) => {
+            set_status_command(service, ItemStatus::Canceled, args, options, mode)
+        }
+        Command::Reopen(args) => set_status_command(service, ItemStatus::Open, args, options, mode),
         Command::Delete { target } => output_write(&service.delete(target, options)?, mode),
         Command::EmptyTrash => output_write(&service.empty_trash(options)?, mode),
         Command::Project { command } => match command {
@@ -616,6 +714,21 @@ fn run_service_command(
             ProjectCommand::Edit(args) => {
                 let result = service.edit(&edit_item(args)?, options)?;
                 output_write(&result, mode)
+            }
+            ProjectCommand::Regroup(args) => {
+                let result = service.regroup_project(
+                    &args.project,
+                    &RegroupOptions {
+                        by: args.by.into(),
+                        heading_format: args.heading_format.clone(),
+                        descending: args.desc,
+                        undated_heading: args.undated_heading.clone(),
+                        new_title: args.title.clone(),
+                        keep_old: args.keep_old,
+                    },
+                    options,
+                )?;
+                output_regroup(&result, mode)
             }
         },
         Command::Tag { command } => match command {
@@ -986,6 +1099,120 @@ fn output_write(result: &WriteResult, mode: OutputMode) -> Result<()> {
             }
             if !result.sent {
                 println!("url: {}", result.url);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn set_status_command(
+    service: &Service,
+    status: ItemStatus,
+    args: &BulkStatusArgs,
+    options: &WriteOptions,
+    mode: OutputMode,
+) -> Result<()> {
+    if let Some(target) = &args.target {
+        if !args.filters.is_default() {
+            return Err(Error::InvalidInput(
+                "pass either a target or filters, not both".to_string(),
+            ));
+        }
+        return output_write(&service.set_status(target, status, options)?, mode);
+    }
+    if !args.filters.has_scope_filter() {
+        return Err(Error::InvalidInput(
+            "bulk status needs at least one filter (for example --project, --tag, --text, or --deadline-to); pass a target to update one item"
+                .to_string(),
+        ));
+    }
+    let query = build_query(None, &args.filters)?;
+    output_bulk_status(&service.set_status_bulk(&query, status, options)?, mode)
+}
+
+fn output_bulk_status(result: &BulkStatusResult, mode: OutputMode) -> Result<()> {
+    match mode {
+        OutputMode::Json | OutputMode::Ndjson => output(mode, result),
+        OutputMode::Text => {
+            let state = if result.sent { "sent" } else { "dry-run" };
+            println!(
+                "{state} bulk {}: matched {}, requested {}, skipped {}",
+                result.status.as_str(),
+                result.matched,
+                result.requested,
+                result.skipped.len()
+            );
+            println!(
+                "verification: {} ({} attempt(s), {} ms)",
+                result.verification.verified,
+                result.verification.attempts,
+                result.verification.elapsed_ms
+            );
+            for item in &result.updated {
+                let state = if item.confirmed {
+                    "confirmed"
+                } else {
+                    item.reason.as_deref().unwrap_or("not verified")
+                };
+                println!("  {}  {}  [{state}]", item.id, item.title);
+            }
+            for skipped in &result.skipped {
+                println!(
+                    "  skipped {}  {}  [{}]",
+                    skipped.id, skipped.title, skipped.reason
+                );
+            }
+            for warning in &result.warnings {
+                println!("warning: {warning}");
+            }
+            if !result.sent
+                && let Some(url) = &result.url
+            {
+                println!("url: {url}");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn output_regroup(result: &RegroupResult, mode: OutputMode) -> Result<()> {
+    match mode {
+        OutputMode::Json | OutputMode::Ndjson => output(mode, result),
+        OutputMode::Text => {
+            let state = if result.dry_run {
+                "dry-run"
+            } else if result.sent {
+                "sent"
+            } else {
+                "planned"
+            };
+            println!(
+                "{state} regroup {:?} by {} -> {:?}: {} to-dos in {} heading(s)",
+                result.project_title,
+                result.by.as_str(),
+                result.new_project_title,
+                result.total,
+                result.groups.len()
+            );
+            for group in &result.groups {
+                println!("  {}  ({})", group.heading, group.count);
+            }
+            if result.root_count > 0 {
+                println!("  <project root>  ({})", result.root_count);
+            }
+            if let Some(id) = &result.new_project_id {
+                println!("new project: {id}");
+            }
+            println!(
+                "verification: {} ({} attempt(s), {} ms), moved {}, old trashed {}",
+                result.verification.verified,
+                result.verification.attempts,
+                result.verification.elapsed_ms,
+                result.moved,
+                result.old_trashed
+            );
+            for warning in &result.warnings {
+                println!("warning: {warning}");
             }
             Ok(())
         }

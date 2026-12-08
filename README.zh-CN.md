@@ -32,6 +32,8 @@ English: [README.md](README.md)
 - 不区分大小写的文本搜索，以及基于 Rust 正则的标题 / 备注过滤
 - 稳定 UUID 解析：完整 id、4 位及以上前缀、精确标题或唯一标题子串；歧义引用返回候选，不会猜测
 - 支持创建、部分编辑、完成、取消、重新打开、在项目 / 区域 / 标题分组间移动，以及移入 Trash
+- 按条件批量修改状态（`done` / `cancel` / `reopen`），作为一条经过校验的 Things JSON 批量请求发送
+- 项目重组：按日期字段重建项目标题分组，同时保留每个任务的 id 与字段
 - 基于严格 `HH:MM` 输入的时间提醒
 - 标签与区域的创建 / 重命名 / 删除，并提供使用计数
 - 从文件或标准输入批量导入 Things JSON，并按条目回读身份
@@ -129,6 +131,16 @@ ta edit <id> --append-notes "Ask legal for feedback"
 ta edit <id> --reminder 08:45
 ta done <id>
 ta reopen <id>
+
+# 按条件批量修改状态（先预览，再确认）
+ta done --project Launch --deadline-to 2026-12-31 --dry-run --json
+ta done --project Launch --deadline-to 2026-12-31 --yes
+ta reopen --tag follow-up --yes
+
+# 按截止日期重建项目标题分组
+ta project regroup Launch --by deadline \
+  --heading-format "%Y年%-m月%-d日" --undated-heading "未排期" --dry-run --json
+ta project regroup Launch --by deadline --yes
 
 # 标签、区域与导入
 ta tag add "deep-work"

@@ -22,4 +22,7 @@ pub use models::{
     Area, ChecklistItem, Heading, Item, ItemStatus, ItemType, Project, StartBucket, Tag, Todo, View,
 };
 pub use query::{Filter, ItemQuery, SortField, SortOrder};
-pub use service::{CreateTodo, EditItem, Service, WriteOptions, WriteResult};
+pub use service::{
+    BulkStatusResult, BulkStatusSkip, CreateTodo, EditItem, GroupField, RegroupGroup,
+    RegroupOptions, RegroupResult, Service, WriteOptions, WriteResult,
+};

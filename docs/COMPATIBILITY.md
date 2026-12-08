@@ -34,6 +34,8 @@ already passed.
 | Edit to-do | `things:///update` | Before/after fields, including date/time reminder |
 | Edit project | `things:///update-project` | Before/after fields, including date/time reminder |
 | Complete/cancel/reopen | `AppleScript` status | Exact status |
+| Bulk complete/cancel/reopen | `things:///json` updates | Per-item status read-back |
+| Project regroup | `things:///json` create + move | Headings, project, and per-to-do heading read-back |
 | Delete | `AppleScript` delete | Trashed flag |
 | Empty Trash | `AppleScript` empty trash | Trash count reaches zero |
 | Create tag | `AppleScript` | Tag appears |
@@ -99,9 +101,23 @@ of attempting the operation.
 
 ### Headings
 
-Things exposes no scripting command for headings, so they can be read and used as
-a filter, but not created, renamed, or deleted. Headings and reminder removal
-without changing an item's schedule are edited in the Things UI.
+Things exposes no scripting command for headings, so they can be read and used
+as a filter, but not created, renamed, or deleted in an existing project. The
+`json` URL accepts heading items only while creating a new project, which is
+why `project regroup` rebuilds the project: it creates a replacement with
+headings, moves every to-do by `list-id` + `heading-id`, reads back each move,
+and only then trashes the original. Direct heading rename/delete and reminder
+removal without changing an item's schedule still require the Things UI.
+
+### Bulk status
+
+Bulk status uses one `things:///json` payload containing `operation: update`
+items rather than one AppleScript call per to-do. The open/closed status filter
+is derived from the command, so every matched to-do needs the same transition.
+Repeating items are refused and reported in `skipped`. Things processes JSON
+updates asynchronously; verification polls until every requested status is
+observed or `verify_timeout_ms` expires. A batch is capped at 500 items instead
+of being silently truncated.
 
 ### Verification
 

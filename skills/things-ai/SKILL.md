@@ -6,8 +6,8 @@ description: Operate Things 3 through the local `ta` CLI or MCP server with veri
 # Things AI
 
 Use this skill when the user asks to inspect, search, create, edit, complete,
-reopen, delete, tag, organize into areas, empty the Trash, or import Things 3
-items.
+reopen, delete, tag, organize into areas, regroup a project with headings, empty
+the Trash, or import Things 3 items.
 
 ## Preconditions
 
@@ -68,9 +68,41 @@ ta trash --json --limit 20
   `empty-trash` removes it.
 - Areas can be created, renamed, and deleted; deleting an area keeps its
   projects and to-dos.
-- Headings are read-only: Things has no scripting command for them.
+- Headings cannot be created in an existing project. Use
+  `ta project regroup` to rebuild the project, or edit headings in Things.
 - Items in Things Trash are reachable by id but are never matched by title.
 - Unknown tags are ignored unless `--create-tags` is set.
+
+## Bulk status
+
+`done`, `cancel`, and `reopen` accept filters instead of a target:
+
+```sh
+ta done --project "Launch" --deadline-to 2026-12-31 --dry-run --json
+ta done --project "Launch" --deadline-to 2026-12-31 --yes --json
+ta reopen --tag follow-up --yes --json
+```
+
+At least one scoping filter is required. The status filter is derived from the
+command, so do not pass `--status`. `--yes` is required unless `--dry-run` is
+set. Read `matched`, `requested`, `skipped`, and `verification.verified`.
+Repeating to-dos appear in `skipped` with reason `repeating`; already-closed
+items do not match a second run. Batches above 500 to-dos are rejected.
+
+## Regroup a project
+
+```sh
+ta project regroup "Launch" --by deadline --dry-run --json
+ta project regroup "Launch" --by deadline \
+  --heading-format "%Y年%-m月%-d日" --undated-heading "未排期" --yes --json
+```
+
+`--by` is `deadline`, `start-date`, or `created-at`. The command creates a
+replacement project with headings, moves every non-repeating to-do (preserving
+ids and fields), verifies each move, and then trashes the original unless
+`--keep-old` is set. Closed projects must be reopened first. Inspect
+`verification.verified`, `moved`, and `old_trashed`; if verification fails the
+original is kept.
 
 ## Bulk import
 
